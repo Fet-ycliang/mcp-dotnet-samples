@@ -1460,7 +1460,7 @@ Databricks 使用 **Client Credentials Grant（RFC 6749 §4.4，即 Machine-to-M
 
 **目前 live 路徑：Databricks → NCC private endpoint → PLS → ILB → Proxy VM → APIM Internal VNet（intranet 全程私網）**
 
-> APIM 部署模式為 VNet internal injection（Developer SKU / stv1），閘道 IP `172.18.78.4` 屬於公司內部私有 IP；stv1 SKU **不原生支援** Azure Private Link inbound private endpoint。為讓 Databricks managed VNet 透過 NCC 建立 private link 連到 APIM，必須中間放一層 Standard Internal Load Balancer（`apim-fet-outlook-email-ncc-lb`）+ Private Link Service + reverse proxy VM（`apim-fet-outlook-email-ncc-proxy-vm`）。整條流量**不經過公開 internet**。
+> 現有 Developer APIM 已注入 Internal VNet（閘道 IP `172.18.78.4`），不能同時啟用原生 inbound Private Endpoint。Databricks managed VNet 透過 NCC 連到 Private Link Service，再經 Standard Internal Load Balancer（`apim-fet-outlook-email-ncc-lb`）和 reverse proxy VM（`apim-fet-outlook-email-ncc-proxy-vm`）抵達 APIM。這段 MCP 流量不經公開網際網路。
 >
 > 詳細的 NCC PE 設定步驟請見「**APIM Internal-VNet 透過 NCC PE 暴露給 Databricks 的架構**」章節。
 
@@ -1471,7 +1471,7 @@ sequenceDiagram
     participant Entra as Entra ID<br/>tenant bb5ad653
     participant PLS as Private Link Service<br/>(掛在 apim-fet-outlook-email-ncc-lb<br/>Standard ILB frontend)
     participant Proxy as apim-fet-outlook-email-<br/>ncc-proxy-vm<br/>(reverse proxy)
-    participant APIM as APIM Internal VNet<br/>apim-fet-outlook-email<br/>172.18.78.4 (Developer / stv1)
+    participant APIM as APIM Internal VNet<br/>apim-fet-outlook-email<br/>172.18.78.4 (Developer)
     participant ACA as ACA backend<br/>fet-outlook-email-ca
     participant Graph as Microsoft Graph<br/>Mail.Send
 
@@ -1514,7 +1514,7 @@ sequenceDiagram
 
 ##### 為什麼需要 LB + Proxy VM
 
-APIM `apim-fet-outlook-email` 是 **stv1 Developer SKU** + Internal VNet injection（private IP `172.18.78.4`）。stv1 SKU 在 Azure 上**不支援** native Private Link inbound private endpoint，所以 Databricks NCC 沒辦法直接建立一條 PE 指向 APIM resource ID。
+現有 `apim-fet-outlook-email` 採用 Internal VNet injection，因此 NCC PE 的目標是 **PLS resource ID**，不是 APIM resource ID。
 
 解法：在 APIM 旁邊另建一條由我們自己掌控的 Private Link 暴露路徑：
 
@@ -1577,7 +1577,7 @@ az network private-link-service list \
 1. 建立（或選用）這個 workspace 對應的 NCC（Network Connectivity Configuration）
 2. 把 NCC bind 到目標 workspace
 3. 在該 NCC 上 Add private endpoint rule：
-   - **Resource type**: `Microsoft.Network/privateLinkServices`（**不是** `Microsoft.ApiManagement/service`，因為 stv1 APIM 不原生支援）
+   - **Resource type**: `Microsoft.Network/privateLinkServices`（現有架構的 PE 由 PLS 端核准）
    - **Resource ID**: 上一步記下的 PLS id
    - **Domain names**：手動填 `apim-fet-outlook-email.azure-api.net`（NCC PE 設定裡需要手動填的 FQDN，會在 Databricks managed VNet 內解析到 PE 的私有 IP）
 
@@ -1677,68 +1677,24 @@ NCC 端送出 PE 後，到 Azure Portal 找到 **PLS**（不是 APIM！）：
 
 ---
 
-#### Basicv2 / stv2 migration 評估（**僅評估，本 plan 不執行**）
+#### APIM 原生 Private Endpoint 移轉評估
 
-> 目前 APIM 是 **Developer SKU（stv1 platform）**，這是用 LB + PLS + Proxy VM 三層手動架構的根因。stv2 v2 SKU（`Basicv2` / `Standardv2` / `Premium-stv2`）原生支援 Azure Private Link inbound private endpoint，可讓 NCC 直接連 APIM resource，移除 LB / PLS / Proxy VM 三個共用元件。
->
-> 本章節純做可行性與成本評估，**這次不執行**；若日後決定動，再開獨立 migration plan 處理。
+**新增 workspace 時沿用現有 PLS，不要為了原生 PE 改用 Basicv2。** `infra/ai-gateway-apim.bicep` 的 `deployPrivateEndpoint` 只控制是否建立 PE，不會檢查 SKU 相容性。部署前請核對 [Microsoft Learn 的網路功能表](https://learn.microsoft.com/azure/api-management/virtual-network-concepts)與 [Private Endpoint 限制](https://learn.microsoft.com/azure/api-management/private-endpoint#limitations)。
 
-##### 簡化幅度
-
-| 元件 | 現況：stv1 Developer + LB + PLS + Proxy VM | 改為：stv2 Basicv2 + Native PE |
-| --- | --- | --- |
-| `apim-fet-outlook-email-ncc-lb`（Standard ILB） | 必要 | **可移除** |
-| Private Link Service | 必要 | **可移除**（APIM 原生 PE 取代） |
-| `apim-fet-outlook-email-ncc-proxy-vm` | 必要（接 LB → APIM） | **可移除** |
-| APIM Internal VNet injection | 是（private IP `172.18.78.4`） | **不能用**（stv2 沒有 VNet injection 模式，改成 outbound VNet integration + inbound Private Link） |
-| 新 workspace NCC PE 目標 | PLS resource ID（手動填 Domain names） | **APIM resource ID + sub-resource `Gateway`**（NCC 自動處理 DNS） |
-| 跨 Tenant Approval | PLS visibility + 跨 Tenant 設定 | APIM 端 PE Approval（標準 Azure Private Link 跨 Tenant 流程，比 PLS 更直接） |
-| `apim-private-dns.bicep` 5 個 `azure-api.net` zone | 必要（VNet 內解析到 `172.18.78.4`） | **要改**：改用 NCC 端自動 manage 的 `privatelink.azure-api.net`（NCC 自帶） |
-| 維運外部資源數 | 4 個（APIM + LB + PLS + VM） | 1 個（APIM） |
-
-##### 跨 Tenant 場景下的額外簡化
-
-跨 Tenant 場景下 Basicv2 的優勢比同 Tenant 更突出：
-
-| 跨 Tenant 痛點 | Developer + LB + PLS + Proxy VM | Basicv2 + Native PE |
-| --- | --- | --- |
-| Domain names 手填 | 必填，填錯就 DNS 失敗 | NCC 自動 manage `privatelink.azure-api.net` |
-| PLS visibility 跨 sub/tenant 設定 | 必設（多一個冷門欄位） | 不需要 PLS，直接用 APIM 端的 PE Approval blade |
-| Resource type 選擇 | `Microsoft.Network/privateLinkServices`（NCC UI 進階選項） | `Microsoft.ApiManagement/service` + sub-resource `Gateway`（NCC UI 標準清單） |
-| Proxy VM SNI/Host 處理 | 必要（stv1 不認 PE 帶來的 Host header） | 不需要，APIM 直接收 Native PE |
-
-##### 隱含成本（不能忽視）
-
-1. **APIM 不能 in-place 升級 Developer → Basicv2**（不同 platform stack），必須**重建**：
-   - Export 全部 APIs / policies / products / subscriptions / named values
-   - 建新 APIM
-   - Import 設定，重新對 ACA / Function backend 做 link
-   - 重新驗 split-auth OAuth facade（`/mcp-oauth/*` 全部 policy）
-2. **既有 Internal-VNet → ACA backend 的 intranet 路徑要重新設計**：stv2 沒有「APIM 跑在你的 subnet 內」這種模式；APIM 對 ACA 的 outbound 改走 outbound VNet integration（subnet delegation `Microsoft.Web/serverFarms` 之類），需要 reconfig
-3. **Claude Code / Copilot CLI 的 OAuth 自動發現要重驗**：APIM gateway 從 `172.18.78.4`（Internal-VNet private IP）改成 Native PE 的私有 IP；VNet 內 `apim-private-dns.bicep` 的 5 個 zone 改成 `privatelink.azure-api.net`，所有 caller 的 DNS 路徑要重驗
-4. **policy `<audiences>` / `<issuers>` 中暫時保留的 legacy v1 token 支援可能要重新評估**（APIM 重建後 binding 會重新設）
-5. **時間成本**：規畫 + 執行 + 驗證 1–2 週，跨團隊（Claude Code 使用者 + Databricks 使用者 + 任何其他 caller）都要被通知 / 重驗
-
-##### 決策矩陣
-
-| 情境 | 建議 |
+| 情境 | 判斷與處理 |
 | --- | --- |
-| 短期內只多這一個 workspace（含跨 Tenant 那條） | **沿用現架構**，跑「跨 Tenant Checklist」即可，不需要動 APIM SKU |
-| 預期未來 3+ 個 workspace 陸續接入（含多 Tenant） | **規畫升 Basicv2**，每多一個 caller 省一輪手填 Domain names + PLS visibility |
-| 想立刻簡化但不重建 APIM | **把現有手動資源 IaC 化**（新增 `infra/modules/apim-ncc-pe-frontend.bicep`），Migration 留待 future；這次也不做 |
-| 想擺脫 stv1 platform 限制（per region quota / scale-out） | 不論 workspace 數量，都建議升 Basicv2 |
+| Classic Developer / Premium | 未注入 VNet 時支援原生 PE；已注入 Internal 或 External VNet 時不能並用。現有 Developer 屬於後者。 |
+| Basicv2 | 不支援原生 PE。遇到 `PrivateEndpointNotSupportedInServiceSku` 不必換 subnet。若要求私網入口，不能只關掉 `deployPrivateEndpoint` 就視為完成。 |
+| Standardv2 | 可評估 Gateway inbound PE 搭配 outbound VNet integration。PE 只處理進站流量，不會自動打通 APIM 到私有 ACA 的路徑。 |
 
-##### 結論
+**不要直接套用 `infra/ai-gateway-apim.3101.parameters.json`**：該檔開啟 `deployPrivateEndpoint`，卻未覆寫範本預設的 `Basicv2`。若要建立 PE，必須先明確指定相容的 `apimSku` 並確認網路模式。
 
-**這次不執行 Basicv2 migration**。短期工作項目只有：
-1. 文件對齊現況（本次完成）
-2. 跨 Tenant Checklist 跑通（操作層面，不在文件範圍）
+若另案移轉，先保留現有路徑供回復，依序確認：
 
-若日後決定要升，建議的執行順序：
-1. 先把 LB / PLS / Proxy VM 收進 Bicep（確保現況可重建）
-2. 規畫 APIM stv1 → stv2 的 migration window（含 backend re-link 與 OAuth facade 驗證）
-3. Migration 完成後，把 LB / PLS / Proxy VM 從 Bicep 與 Azure 上一起拆除
-4. 更新本章節，把現況改成 stv2 + Native PE
+1. 確認目標 workspace 的 NCC 支援 APIM `Gateway` 子資源及所需的跨租戶核准流程。不要假設 Azure 支援 PE 就表示 NCC 能直接連線。
+2. 在新環境還原 API、policy、named values 與後端設定。獨立部署 `infra/deploy-mcp-api.bicep` 時，`backendUrl` 必填，請使用 ACA 基底 URL；`/outlook-email/mcp` 是用戶端呼叫 APIM 的路徑。
+3. 確認 PE 已核准、各用戶端將閘道 FQDN 解析至私有 IP，且 APIM 能連到私有 ACA，再停用公網存取。若不允許暫時開放公網，先確認部署流程符合網路政策。
+4. 關閉公網後，分別驗證 CLI 的 OAuth 自動探索與 Databricks M2M，兩者都要能完成 `initialize` 和 `tools/list`。所有共用 workspace 切換完成且不再依賴舊路徑後，才評估移除 PLS、ILB 和 Proxy VM。
 
 ### 路徑 B：Claude Code / Copilot CLI — Authorization Code Grant with PKCE (RFC 7636)
 
@@ -1897,7 +1853,7 @@ az deployment group create \
 
 6. **Databricks 走 APIM retained path** ✅ **已完成**：透過手動建立的 `apim-fet-outlook-email-ncc-lb`（Standard ILB）+ Private Link Service + `apim-fet-outlook-email-ncc-proxy-vm` reverse proxy，Databricks 已能透過 NCC PE 走 APIM retained path（2026-04-12 ESTABLISHED）。剩餘改善方向：
    - **把 LB / PLS / Proxy VM 收進 Bicep**：目前 3 個元件純手動維運，新增 workspace 仍須手動到 Portal Approve。中期可建立 `infra/modules/apim-ncc-pe-frontend.bicep` 自動化（仍保留 Approval 為手動，因為跨 caller 範圍）。
-   - **評估升 Basicv2（stv2）SKU**：stv2 原生支援 Azure Private Link inbound PE，可讓 NCC 直接連 APIM resource，移除 LB / PLS / Proxy VM 三個共用元件；trade-off 詳見「**Basicv2 / stv2 migration 評估**」章節。
+   - **評估簡化私網入口**：先確認 SKU、NCC 與私有後端連線條件，詳見「APIM 原生 Private Endpoint 移轉評估」。
 7. **統一到 MCP v2 + PKCE**：M2M 路徑目前走 MCP v1（沒有 `/.well-known` discovery）。若 Databricks 支援 MCP v2 的 client credentials 流程，可考慮統一走 APIM `/mcp-oauth/` facade，讓所有 caller 都透過同一個 entry point 進入，簡化 policy 維護。
 
 <a id="common-troubleshooting"></a>
@@ -2070,7 +2026,7 @@ sequenceDiagram
 1. **OAuth Machine to Machine 的欄位語意沒有問題**：Host / Port / Client ID / Client secret / scope / token endpoint / base path 這套填法本身是對的。
 2. **Dedicated caller app 直打 APIM 已驗證成功**：使用同一組 caller app 做 client credentials，`/outlook-email/mcp initialize` 與 `tools/list` 都可回 `200`，而且回應中看得到 `send_email`。
 3. **目前環境的 APIM host 解析到 private IP**：`apim-fet-outlook-email.azure-api.net` 在 APIM 自身 VNet 內解析到 `172.18.78.4`（Internal VNet injection）；在 Databricks managed VNet 內則由 NCC PE 的 DNS override 解析到 PE 的私有 IP。
-4. **stv1 SKU 不能直接被 NCC 連**：APIM Developer SKU 是 stv1 platform，不原生支援 Azure Private Link inbound PE。因此採用「ncc-lb (Standard ILB) + Private Link Service + ncc-proxy-vm reverse proxy」三層手動架構，把 Internal VNet APIM 暴露成可被 NCC PE 連線的 PLS endpoint。
+4. **現有 APIM 已注入 Internal VNet**：NCC PE 連到 PLS，再經 Standard ILB 與 reverse proxy VM 抵達 APIM。核准連線時請選 PLS 而非 APIM。
 5. **若 Databricks 端仍失敗，排查重點是 NCC PE 鏈路完整性**：
    - PLS 端是否 ESTABLISHED（不是 Pending）
    - NCC PE 的 Domain names 是否含 `apim-fet-outlook-email.azure-api.net`
