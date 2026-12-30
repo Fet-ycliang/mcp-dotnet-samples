@@ -92,7 +92,7 @@
 - **目前 live APIM resource 名稱**是 `apim-fet-outlook-email`；`AZURE_APIM_NAME` 或 README 內的 `fet-mcp-apim-bst` 只應視為 env / 範例值，不要直接當成已落地資源名稱。
 - **目前 live APIM retained path backend** 是 ACA `fet-outlook-email-ca`；若要讓 azd 直接接手並持續更新這個既有 ACA，請設定 `AZURE_APIM_BACKEND_CONTAINER_APP_NAME=fet-outlook-email-ca`。template 會沿用該 ACA 的 managed environment / 目前 image 當 deploy baseline，再把 azd service 與 APIM backend 一起對準它。這個參數目前假設 ACA 與本次部署在**同一個 resource group**，而且該 ACA 已啟用 ingress 並有可用 FQDN。注意：template **不會**順手替既有 ACA 補完所有 auth / network 鎖定，你仍要自己確認 ACA 不會變成繞過 APIM 的入口。
 - **目前 live frontend 已是 private-only ingress**：Function App 走 **Private Link / private endpoint**，且 `publicNetworkAccess=Disabled`；APIM gateway 走 **Internal VNet + private DNS**。若有人說「frontend 都走 private link」，要先確認他是泛指私網入口，還是嚴格要求 **APIM 也必須是 Azure Private Link**。
-- **Databricks → APIM 走 NCC PE 三層手動架構**：APIM stv1 Developer SKU 不原生支援 Azure Private Link inbound PE，所以同 Tenant 內 Databricks 透過手動建立的 `apim-fet-outlook-email-ncc-lb`（Standard ILB）+ Private Link Service + `apim-fet-outlook-email-ncc-proxy-vm`（reverse proxy）連到 APIM。這三個元件**不在 Bicep**，`azd up` 不會碰它們；新增 workspace 比照辦理時要在 Databricks NCC 加 PE 指向**同一條 PLS resource ID**，再到 PLS（不是 APIM）端 Approve。詳見 `README.md` 的「APIM Internal-VNet 透過 NCC PE 暴露給 Databricks 的架構」章節。
+- **Databricks → APIM 走 NCC PE 三層手動架構**：現有 Developer APIM 已注入 Internal VNet，不能同時使用原生 inbound PE。PLS、Standard ILB 和 reverse proxy VM 不在 Bicep；新增 workspace 時，NCC PE 指向同一條 PLS resource ID，在 PLS 端核准。詳見 `README.md` 的 NCC PE 架構章節。
 - **注意這不是 template 預設值**：目前 live retained path 之所以對準 `fet-outlook-email-ca`，是因為這個 azd env 已把 `AZURE_APIM_INTERNAL_VNET=true` 與 `AZURE_APIM_BACKEND_CONTAINER_APP_NAME=fet-outlook-email-ca` 打開；`main.parameters.json` 的預設仍是空字串或 `false`。
 - **APIM subnet**：`apim-subnet`，`172.18.78.0/28`，位於 `apim-bst-vnet`，NSG `172.18.78.0_24_APIM` 與 Route Table `DG-Route-APIM` 已就位，重建 APIM 時 subnet 本身不需異動。
 - Graph 認證模式的優先序是：`EntraId__UseManagedIdentity` 明確值 > 明確提供的 `EntraId__TenantId` / `ClientId` / `ClientSecret` > `AZURE_CLIENT_ID` fallback。不要只看 `AZURE_CLIENT_ID` 來判斷目前是否一定走 managed identity。
@@ -155,6 +155,7 @@
 - 本機直接打 HTTP `/mcp` 除錯時，回應可能是 SSE `text/event-stream`，而且不一定會帶 `mcp-session-id` header；PowerShell / curl 要直接解析 `event:` / `data:` 行，不要只假設是一般 JSON。
 - `send_email` 的 payload 驗證雖然在 `OutlookEmailService`，但 tool instance 先要能 resolve `GraphServiceClient`；若本機沒設好 Entra 參數，可能會在進入 tool / service 驗證前就先因 DI 或 auth 設定失敗。
 - `send_email` 目前會把 service 例外轉成 `errorMessage` 放在 tool 結果內，因此 `tools/call` 不一定會用 MCP envelope 的 `isError=true` 呈現；排查時要一起看 `result.content[0].text` 與 server log。
+- **測試寄信先確認信箱，再區分送出與送達**：`git config user.email` 是提交者資料，不保證是本人的可用信箱。若只指定「寄給我」，優先使用已確認的本人信箱；只有 Git 地址時先確認。`OutlookEmailService` 在 Graph `PostAsync` 成功後回傳原請求，不是送達回條。沒有錯誤時可回報「Graph 已接受」，看到收件匣或郵件追蹤的送達紀錄後才能說「已送達」。
 - private Function App / SCM 在有公司 proxy 的環境下，通常要補 `NO_PROXY`；否則看起來像是 server 壞了，其實是流量被送去公網。
 - 若 APIM remote MCP 使用 `Authorization: Bearer ${OUTLOOK_EMAIL_APIM_ACCESS_TOKEN}`（例如 `.claude\mcp.json` 內的範例），啟動 Claude Code / Copilot CLI 前，先在同一個 shell 刷新 access token。
 - **但更推薦直接走 OAuth auto-discovery**：APIM `/mcp-oauth/*` facade 已完整；Claude Code / Copilot CLI 的 `.mcp.json` 對 outlook-email 只要寫 `{"type":"http","url":"https://apim-fet-outlook-email.azure-api.net/outlook-email/mcp"}`，**不要**再放 `headers.Authorization` 或 env var 的 bearer。原因：client 看到 `headers.Authorization` 時優先用它送 request；就算 OAuth flow 已完成並在 `~/.claude/.credentials.json` 存了 token，UI 顯示 `Auth: ✔ authenticated`，實際 request 仍會套設定檔的靜態 header（env var 展開為空就變 `Bearer `），結果 APIM 回 401 → UI `Status: ✘ failed`。移除 `headers` 後，client 會改用已存的 OAuth token，`/mcp initialize` 回 200 SSE 正常。
@@ -187,15 +188,7 @@
 - 若調整內容框大小或文字上限，記得保留 auto-fit 或同步收緊 validation；不然 deck 雖然能開，但長標題 / 長 bullets 會被裁掉。
 
 ### APIM 維運相關陷阱
-- **stv1 APIM 不能直接被 NCC PE 連線**：APIM Developer / Basic / Standard 都是 stv1 platform，不原生支援 Azure Private Link inbound private endpoint。Databricks NCC 若想連 stv1 APIM，必須中間放 `Microsoft.Network/privateLinkServices`（PLS）+ Standard Internal Load Balancer + reverse proxy VM（處理 SNI / Host header），NCC PE 連的是 PLS resource ID，**不是** APIM resource ID。Approval 也是在 PLS blade（不是 APIM blade）做。新增 workspace 比照辦理時不要漏這一步。長期解法是升 **Standardv2 或 Premium-stv2**（才原生支援 Inbound PE）；Basicv2 **不支援** Inbound PE，不要誤用。
-- **APIM SKU 與 Inbound Private Endpoint 支援對照**（實測確認）：
-  | SKU | VNet Injection | Inbound PE |
-  |-----|---------------|-----------|
-  | Developer / Basic / Standard（stv1）| ✅ Internal/External | ❌ |
-  | **Basicv2** | ❌ | **❌**（`PrivateEndpointNotSupportedInServiceSku`）|
-  | **Standardv2** | ❌ | **✅** |
-  | Premium（stv1/stv2）| ✅ | ✅ |
-  無論換哪個 subnet（PE_Subnet / apim-basicv2-subnet / apim-subnet）都是同樣的 SKU-level 錯誤，與 subnet 選擇無關。
+- **先查 SKU 和 VNet 模式，再查 subnet**：`Basicv2` 出現 `PrivateEndpointNotSupportedInServiceSku` 時，換 subnet 無效。Classic Developer 則是已啟用 VNet injection 才不能並用原生 PE。不要從 SKU 名稱推斷平台版本；選型見 `README.md` 的「APIM 原生 Private Endpoint 移轉評估」。
 - **PLS 無法指向 Basicv2**：`Microsoft.Network/privateLinkServices` 需要你控制的 Standard Internal Load Balancer 前端 IP；Basicv2 跑在 Microsoft 管理的 App Service 基礎設施上（DNS 解析會過 `azurewebsites.net`），無法取得底層 ILB 存取權，所以不能用 PLS 繞過 PE 限制。
 - **`publicNetworkAccess: Disabled` 必須先有 approved PE**：若 APIM 尚無任何 PE connection 就設 Disabled，ARM 會直接回 `DisablingPublicNetworkAccessRequiredPrivateEndpoint`。正確順序：(1) 部署 APIM + PE（publicNetworkAccess=Enabled）→ (2) 確認 PE 已 Approved → (3) 再更新為 Disabled。
 - **APIM Basicv2 的 outbound IP 在 `outboundPublicIPAddresses`**：`publicIPAddresses` 對 Basicv2 回傳 null；要鎖 Container App 的 `ipSecurityRestrictions`，需查 `az rest ... --query properties.outboundPublicIPAddresses`，不是 `properties.publicIPAddresses`。
@@ -211,6 +204,7 @@
 - **改 policy 時直接用 ARM REST `az rest` / curl + Management API 比 `az apim` CLI 快**：`az apim api operation policy` 這個 subcommand 不存在（2.79 CLI）；改用 `PUT /subscriptions/.../apis/{id}/operations/{id}/policies/policy?api-version=2023-05-01-preview`，body 為 `{"properties":{"format":"rawxml","value":"<policies>..."}}`。Windows bash 下 `curl --data-binary @file` 的 file 路徑要用 Unix 樣式 `/tmp/...`，不要寫 Windows 絕對路徑。
 
 ### Bicep / Azure CLI 維運陷阱
+- **獨立部署 MCP API 必須明傳 `backendUrl`**：`infra/modules/mcp-api.bicep` 直接以此值設定 `serviceUrl`，`functionAppName` 只為相容保留。使用 ACA 時傳後端基底 URL，不要把對外的 `/outlook-email/mcp` 填進去，也不要恢復讀取 Function App 的 `defaultHostName`，否則沒有 Function App 的環境可能在 ARM 解析相依資源時失敗。
 - **`az monitor log-analytics workspace delete --force` 仍會互動提示**：`--force` 只是跳過軟刪除（soft delete）保留期，不跳過確認提示；在非互動環境（CLI pipeline / Copilot）下會因 EOF 錯誤而失敗。解法：用 REST API 直接刪除：
   ```powershell
   $token = (az account get-access-token --query accessToken -o tsv)

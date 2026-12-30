@@ -1,5 +1,5 @@
 /**
- * @description Deploy Log Analytics Workspace + Application Insights + APIM Basicv2 with Private Endpoint.
+ * @description Deploy Log Analytics Workspace + Application Insights + APIM with an optional Private Endpoint.
  * Reusable template: provide a unique resourceNameStem for each project instance (3101, 3201, 3901).
  *
  * Derived resource names:
@@ -8,8 +8,8 @@
  *   Log Analytics Workspace  log-<stem>
  *   Private Endpoint         pe-<stem>
  *
- * Basicv2 does NOT support VNet injection (apimVirtualNetworkType must be 'None').
- * Use deployPrivateEndpoint=true for inbound private access via Azure Private Link.
+ * Basicv2 supports neither VNet injection nor inbound Private Endpoints.
+ * Select a compatible SKU and network mode before setting deployPrivateEndpoint=true.
  *
  * Usage:
  *   az deployment group create \
@@ -29,7 +29,7 @@ param resourceNameStem string
 @description('Location for all resources.')
 param location string = resourceGroup().location
 
-@description('APIM pricing tier. Basicv2 does not support VNet injection; use deployPrivateEndpoint for inbound private access.')
+@description('APIM pricing tier. Basicv2 supports neither VNet injection nor inbound Private Endpoints.')
 @allowed([
   'Consumption'
   'Developer'
@@ -52,7 +52,7 @@ param apimVirtualNetworkType string = 'None'
 @description('Name of the existing virtual network. Used for Private Endpoint subnet reference.')
 param virtualNetworkName string = 'apim-bst-vnet'
 
-@description('Name of the existing subnet for Private Endpoint placement (Basicv2) or VNet injection (v1 tiers).')
+@description('Name of the existing subnet for Private Endpoint placement or VNet injection.')
 param apimSubnetName string
 
 @description('Publisher email shown in the APIM portal.')
@@ -64,7 +64,7 @@ param publisherName string = 'Microsoft'
 @description('Optional user-assigned managed identity resource ID for APIM backend token acquisition.')
 param managedIdentityResourceId string = ''
 
-@description('Deploy an inbound Private Endpoint for the APIM Gateway sub-resource. Recommended for Basicv2.')
+@description('Deploy an inbound Private Endpoint for the APIM Gateway sub-resource. Not supported on Basicv2 or VNet-injected classic instances.')
 param deployPrivateEndpoint bool = false
 
 @description('Deploy APIM private DNS A-records. For PE mode, adds a DNS zone group on the PE. For VNet injection mode, creates manual A-records via apim-private-dns.bicep.')
@@ -168,7 +168,7 @@ module apimService './modules/apim.bicep' = {
   }
 }
 
-// Private Endpoint for APIM Gateway sub-resource (Basicv2 inbound private access).
+// Private Endpoint for the APIM Gateway sub-resource.
 resource apimPrivateEndpoint 'Microsoft.Network/privateEndpoints@2023-09-01' = if (deployPrivateEndpoint) {
   name: peName
   location: location
@@ -210,7 +210,7 @@ resource apimPeDnsZoneGroup 'Microsoft.Network/privateEndpoints/privateDnsZoneGr
 }
 
 // Manual A-records for VNet injection mode (Developer/Standard/Premium with Internal/External VNet).
-// Not used for Basicv2 PE deployments.
+// Private Endpoint deployments use the DNS zone group above.
 module apimPrivateDns './modules/apim-private-dns.bicep' = if (!deployPrivateEndpoint && deployApimPrivateDns) {
   name: 'apim-dns-${take(uniqueString(apiManagementName, resourceGroup().id), 8)}'
   scope: resourceGroup(effectiveDnsRg)
